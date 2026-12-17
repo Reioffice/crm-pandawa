@@ -12,26 +12,45 @@ function server(fn, ...args) {
 }
 let S = { tok: null, user: null, page: 'dashboard', cache: {} };
 try { S.tok = sessionStorage.getItem('crm_tok'); S.user = JSON.parse(sessionStorage.getItem('crm_user') || 'null'); } catch (e) {}
-const MEMO_ACT = /^(dashboard|antrean|leads|followup|konversiLeads|performa|inbox|templateList|frontlinerData|urutanData)$/, MEMO_TTL = { inbox: 15000 }, TULIS_RE = /^(dashboard|antrean|leads|followup|konversiLeads|inbox|lead|performa|masterData|\w+List|\w+Data)$/;
+/* "Ingat saya": sesi dan tampilan terakhir disimpan di perangkat ini maksimal 5,5 jam (token server berlaku 6 jam), dibuang saat keluar. */
+const LS = (() => { try { return window.localStorage; } catch (e) { return null; } })(), ING_MS = 5.5 * 36e5;
+try { if (LS) {
+  const g = JSON.parse(LS.getItem('crm_ing') || 'null');
+  if (g && g.tok && g.exp > Date.now()) {
+    if (!S.tok) { S.tok = g.tok; S.user = g.user; try { sessionStorage.setItem('crm_tok', S.tok); sessionStorage.setItem('crm_user', JSON.stringify(S.user)); } catch (e) {} }
+    S._ing = g.exp; const sn = JSON.parse(LS.getItem('crm_snap') || 'null');
+    if (sn && sn.exp > Date.now() && S.user && sn.u === S.user.username) S.cache = sn.cache || {};
+  } else { LS.removeItem('crm_ing'); LS.removeItem('crm_snap'); }
+} } catch (e) {}
+function simpanSnap() { if (!LS || !S._ing || !S.tok) return; clearTimeout(S._sn); S._sn = setTimeout(() => { try { const asal = {}; Object.entries(S.cache).forEach(([k, v]) => { const p = k.split('|')[0]; if (k === p + '||' + JSON.stringify([['page', p]])) asal[k] = v; });   // hanya tampilan tanpa saringan (keadaan awal)
+      const j = JSON.stringify({ u: S.user && S.user.username, exp: S._ing, cache: asal }); if (j.length < 1.6e6) LS.setItem('crm_snap', j); } catch (e) {} }, 1500); }
+const MEMO_ACT = /^(dashboard|antrean|leads|followup|konversiLeads|performa|inbox|templateList|frontlinerData|urutanData|lead|master)$/, MEMO_TTL = { inbox: 15000, lead: 20000 }, STALE_OK = { inbox: 90000, lead: 0 },
+  TULIS_RE = /^(dashboard|antrean|leads|followup|konversiLeads|inbox|lead|performa|master|masterData|pengaturan|team|reminder|frontlinerGet|aiRingkasan|aiPercakapan|aiBelum|aiBelumTutup|broadcastPratinjau|\w+List|\w+Data)$/;   // TULIS_RE = daftar aksi BACA (tidak mengubah data)
 S.rp = {};
 async function apiRaw(action, args) {
   const r = await server('api', S.tok, action, args || {});
   if (r.expired) { logout(true); throw new Error(r.error); } if (!r.ok) throw new Error(r.error);
-  if (!TULIS_RE.test(action)) { S.cache = {}; S.rp = {}; }   // aksi yang mengubah data: buang tampilan dan hasil tersimpan
+  if (!TULIS_RE.test(action)) { S.rp = {}; S._wr = Date.now(); }   // aksi yang mengubah data: hasil tersimpan dibuang; tampilan lama TETAP ada sampai data baru siap (tanpa layar kosong)
   return r.data;
 }
 /* Hasil baca halaman utama disimpan 45 detik dan panggilan yang sedang berjalan dipakai bersama (pindah halaman dan prefetch tidak memanggil server dua kali). */
 async function api(action, args) {
   if (!MEMO_ACT.test(action)) return apiRaw(action, args);
-  const k = action + JSON.stringify(args || {}), m = S.rp[k];
-  if (m && Date.now() - m.t < (MEMO_TTL[action] || 45000)) return structuredClone(await m.p);
-  const p = apiRaw(action, args); S.rp[k] = { t: Date.now(), p }; p.catch(() => { if (S.rp[k] && S.rp[k].p === p) delete S.rp[k]; });
+  const k = action + JSON.stringify(args || {}), m = S.rp[k], umur = m ? Date.now() - m.t : 0, basi = STALE_OK[action] === undefined ? 6e5 : STALE_OK[action];
+  if (m && umur < (MEMO_TTL[action] || 45000)) return structuredClone(await m.p);
+  if (m && m.v !== undefined && umur < basi) {   // basi tapi masih layak: tampilkan sekarang, segarkan diam-diam di belakang
+    if (!m.rf) { m.rf = 1; const p = apiRaw(action, args); p.then(v => { if (S.rp[k] !== m) return; const beda = JSON.stringify(v) !== JSON.stringify(m.v); S.rp[k] = { t: Date.now(), p, v }; if (beda) bacaUlang(); }).catch(() => { if (S.rp[k] === m) delete S.rp[k]; }); }
+    return structuredClone(m.v);
+  }
+  const p = apiRaw(action, args), n = { t: Date.now(), p }; S.rp[k] = n; p.then(v => { n.v = v; }, () => { if (S.rp[k] === n) delete S.rp[k]; });
   return structuredClone(await p);
 }
+/* data di server berubah setelah tampilan basi dipakai: gambar ulang pelan-pelan (tidak mengganggu yang sedang mengetik) */
+function bacaUlang() { clearTimeout(S._rv); S._rv = setTimeout(() => { if (S.tok) render(true); }, 60); }
 async function prefetchHal() {
   if (S.pf || !S.tok) return; S.pf = 1;
   const adm = S.user && S.user.peran === 'admin', jalur = [['leads', 'antrean'], ['followup', 'konversi', 'dashboard']];
-  const data = ['inbox', 'templateList', 'frontlinerData'].concat(adm ? ['urutanData'] : []);   // hanya memanaskan hasil panggilan (tanpa menyentuh tampilan)
+  const data = ['inbox', 'templateList', 'frontlinerData', 'master'].concat(adm ? ['urutanData'] : []);   // hanya memanaskan hasil panggilan (tanpa menyentuh tampilan)
   await Promise.all(jalur.map(async j => { for (const h of j) { if (!S.tok || h === S.page) continue; try { await PAGEFN[h](); } catch (e) {} } }).concat((async () => { for (const a of data) { if (!S.tok) return; try { await api(a); } catch (e) {} } })()));
 }
 const $ = (s, el) => (el || document).querySelector(s), esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -49,7 +68,7 @@ const PAGES = [['-', 'Utama'], ['dashboard', 'Dashboard'], ['antrean', 'Antrean'
 const ADMIN_ONLY = ['reminder', 'master', 'team', 'atur', 'impor', 'aichat', 'broadcast', 'autofu'], NAV_X = ['pesan', 'konversi', 'aichat', 'frontliner', 'broadcast', 'autofu', 'template', 'kpr', 'panduan', 'bantuan', 'reminder', 'master', 'team', 'atur', 'impor'];
 /* ---------- kerangka ---------- */
 function shell(title, html) {
-  const baru = S._pg !== S.page; S._pg = S.page;
+  const baru = S._pg !== S.page; S._pg = S.page; S._lh = location.hash; S._lp = S.page;
   const adm = S.user && S.user.peran === 'admin', ada = $('#root .app .main .top h1'), pg = $('#page');
   if (ada && pg && $('#root .sidei')) {   // jalur cepat: kerangka dan menu tidak dibangun ulang tiap pindah halaman
     ada.textContent = title; document.querySelectorAll('#root .sidei .nav').forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + S.page)); pg.innerHTML = html; if (baru) { pg.classList.remove('pgin'); void pg.offsetWidth; pg.classList.add('pgin'); } window.scrollTo(0, 0); return;
@@ -84,7 +103,7 @@ function gantiPin() {
   };
   $('#gps', m).onclick = kirim; m.querySelectorAll('input').forEach(i => i.onkeydown = e => { if (e.key === 'Enter') kirim(); });
 }
-function logout(silent) { try { sessionStorage.clear(); } catch (e) {} S.tok = null; S.user = null; S.rp = {}; S.cache = {}; S.pf = 0; if (!silent) toast('Anda sudah keluar'); renderLogin(silent ? 'Sesi habis. Masuk lagi.' : ''); }
+function logout(silent) { try { sessionStorage.clear(); if (LS) { LS.removeItem('crm_ing'); LS.removeItem('crm_snap'); } } catch (e) {} S._ing = 0; S.tok = null; S.user = null; S.rp = {}; S.cache = {}; S.pf = 0; if (!silent) toast('Anda sudah keluar'); renderLogin(silent ? 'Sesi habis. Masuk lagi.' : ''); }
 // pola kavling: petak tanah, beberapa sudah terjual (kuningan), dipakai sebagai latar halaman masuk
 function lotSvg() {
   const C = 10, R = 8, W = 52, H = 34, G = 8, jual = [3, 11, 14, 22, 27, 35, 38, 46, 52, 59, 66, 71, 77];
@@ -93,9 +112,13 @@ function lotSvg() {
   return '<svg class="lots" viewBox="0 0 ' + (C * (W + G) - G) + ' ' + (R * (H + G) - G) + '" aria-hidden="true">' + r + '</svg>';
 }
 function renderLogin(msg) {
-  $('#root').innerHTML = '<div class="lg"><aside class="lgp">' + lotSvg() + '<div class="lgm">C</div><div class="lgt"><h1>CRM Marketing</h1><p>Lead, follow up, dan chat WhatsApp tim marketing, semuanya di satu tempat.</p></div></aside><form class="login card" id="lf"><h2>Masuk</h2><label>Username<input id="lu" autocomplete="username" autocapitalize="none"></label><label>PIN<input id="lp" type="password" inputmode="numeric" autocomplete="current-password"></label><div class="err" id="le">' + esc(msg || '') + '</div><button class="btn p" style="width:100%">Masuk</button></form></div>';
-  $('#lf').onsubmit = async e => { e.preventDefault(); $('#le').textContent = ''; try { const r = await server('apiLogin', $('#lu').value, $('#lp').value); if (!r.ok) { $('#le').textContent = r.error; return; }
-    S.tok = r.token; S.user = r.user; try { sessionStorage.setItem('crm_tok', S.tok); sessionStorage.setItem('crm_user', JSON.stringify(S.user)); } catch (x) {} render(); } catch (x) { $('#le').textContent = x.message; } };
+  $('#root').innerHTML = '<div class="lg"><aside class="lgp">' + lotSvg() + '<div class="lgm">C</div><div class="lgt"><h1>CRM Marketing</h1><p>Lead, follow up, dan chat WhatsApp tim marketing, semuanya di satu tempat.</p></div></aside><form class="login card" id="lf"><h2>Masuk</h2><label>Username<input id="lu" autocomplete="username" autocapitalize="none"></label><label>PIN<input id="lp" type="password" inputmode="numeric" autocomplete="current-password"></label><label class="lr"><input type="checkbox" id="lr" checked> Ingat saya di perangkat ini (6 jam)</label><div class="err" id="le">' + esc(msg || '') + '</div><button class="btn p" style="width:100%">Masuk</button></form></div>';
+  if (!BRIDGE && !S._warm) { S._warm = 1; server('api', '', 'ping', {}).catch(() => {}); }   // membangunkan server Google selagi pengguna mengetik PIN
+  $('#lf').onsubmit = async e => { e.preventDefault(); $('#le').textContent = ''; const bt = $('#lf button.p'); bt.disabled = true; bt.textContent = 'Masuk...';
+    try { const r = await server('apiLogin', $('#lu').value, $('#lp').value); if (!r.ok) { $('#le').textContent = r.error; bt.disabled = false; bt.textContent = 'Masuk'; return; }
+      S.tok = r.token; S.user = r.user; try { sessionStorage.setItem('crm_tok', S.tok); sessionStorage.setItem('crm_user', JSON.stringify(S.user)); } catch (x) {}
+      try { if (LS && $('#lr').checked) { S._ing = Date.now() + ING_MS; LS.setItem('crm_ing', JSON.stringify({ tok: S.tok, user: S.user, exp: S._ing })); } } catch (x) {} render(); }
+    catch (x) { $('#le').textContent = x.message; bt.disabled = false; bt.textContent = 'Masuk'; } };
 }
 /* ---------- halaman ---------- */
 const PAGEFN = {};
@@ -105,7 +128,7 @@ const pfFunnel = p => { const n = p.total.data, st = ['Appointment', 'Survey', '
 const pfTable = p => '<table><tr><th>' + (p.mode === 'minggu' ? 'Minggu' : 'Bulan') + '</th><th>Data</th>' + p.tahap.map(t => '<th>' + (t === 'Cancel' ? 'Batal' : t) + '</th>').join('') + '</tr>' +
   p.baris.concat([p.total]).map((r, i) => '<tr' + (i === p.baris.length ? ' class="tot"' : '') + '><td>' + esc(r.label) + '</td><td>' + r.data + '</td>' + p.tahap.map(t => '<td>' + r[t] + '</td>').join('') + '</tr>').join('') + '</table>';
 PAGEFN.dashboard = async () => {
-  const d = await api('dashboard'), pf = await api('performa', { marketing: S.pfm || '', mode: S.pfmode || 'bulan' }), mx = Math.max(1, ...d.mingguan), hr = ['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min'];
+  const [d, pf] = await Promise.all([api('dashboard'), api('performa', { marketing: S.pfm || '', mode: S.pfmode || 'bulan' })]), mx = Math.max(1, ...d.mingguan), hr = ['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min'];
   const kp = (c, l, v, h) => '<button class="kpi ' + c + '" data-go="' + h + '"><small>' + l + '</small><b>' + v.toLocaleString('id-ID') + '</b></button>';
   const mk = Object.entries(d.perMarketing).sort((a, b) => b[1].data - a[1].data);
   const pts = d.mingguan.map((v, i) => [30 + i * (540 / 6), 196 - v / mx * 150]), path = pts.map((p, i) => i ? 'C' + ((pts[i - 1][0] + p[0]) / 2) + ' ' + pts[i - 1][1] + ' ' + ((pts[i - 1][0] + p[0]) / 2) + ' ' + p[1] + ' ' + p[0] + ' ' + p[1] : 'M' + p[0] + ' ' + p[1]).join(' '), mxi = d.mingguan.lastIndexOf(Math.max.apply(null, d.mingguan)), tot7 = d.mingguan.reduce((x, y) => x + y, 0);
@@ -318,18 +341,20 @@ function cwConvHtml(d) {
     '<div class="cwk"><div class="tmplp"><select id="cwtpl" aria-label="Isi dari template"><option value="">Template...</option></select></div><div class="r"><textarea id="cwtx" rows="2" placeholder="Tulis balasan..."></textarea><button class="btn p" id="cwsend">Kirim</button></div><small>Terkirim lewat nomor bisnis (Fonnte) dan langsung tercatat di sini. Ctrl+Enter untuk kirim. Pesan yang kamu ketik dari HP tidak tercatat.</small></div>';
 }
 async function cwOpen(id) {
-  S.mid = id; const P = $('#cwp'); if (!P) return; P.classList.add('open'); $('#cwi').innerHTML = cwListHtml(); const C = $('#cwc'); C.innerHTML = '<div class="cwe">Memuat chat...</div>';
+  S.mid = id; const P = $('#cwp'); if (!P) return; P.classList.add('open'); $('#cwi').innerHTML = cwListHtml(); const C = $('#cwc'); C.innerHTML = '<div class="skl" style="padding:18px"><i class="w1"></i><i class="blk"></i></div>';
   try { history.replaceState(null, '', '#pesan:' + encodeURIComponent(id)); } catch (e) {}
   try { const d = await api('lead', { id }); if (S.mid !== id) return; S.mconv = d; C.innerHTML = cwConvHtml(d); const b = $('#cwb'); b.scrollTop = b.scrollHeight; } catch (x) { C.innerHTML = '<div class="cwe"><b>Gagal memuat chat</b>' + esc(x.message) + '</div>'; }
 }
 async function cwKirim() {
-  const tx = $('#cwtx'), teks = tx.value.trim(), btn = $('#cwsend'), id = S.mid; if (!teks) return toast('Tulis pesannya dulu');
-  btn.disabled = true; btn.textContent = 'Mengirim...';
+  const tx = $('#cwtx'), teks = tx.value.trim(), id = S.mid; if (!teks) return toast('Tulis pesannya dulu');
+  const b = $('#cwb'), el = document.createElement('div'); el.className = 'cwm o kirim'; el.innerHTML = esc(teks) + '<small>Mengirim...</small>';   // langsung tampil; pengiriman berjalan di belakang
+  const kosong = b.querySelector('.empty'); if (kosong) kosong.remove(); b.appendChild(el); b.scrollTop = b.scrollHeight; tx.value = ''; tx.focus();
   try {
-    await api('kirimChat', { id, teks }); const d = await api('lead', { id }); S.mconv = d; const it = S.mi.items.find(x => x.id === id);
-    if (it) { it.teks_terakhir = teks.slice(0, 140); it.pesan_terakhir = Date.now(); it.arah_terakhir = 'out_human'; it.menunggu_sejak = null; S.mi.items.sort((a, b) => (b.pesan_terakhir || 0) - (a.pesan_terakhir || 0)); }
-    $('#cwi').innerHTML = cwListHtml(); $('#cwc').innerHTML = cwConvHtml(d); const b = $('#cwb'); b.scrollTop = b.scrollHeight; toast('Pesan terkirim');
-  } catch (x) { toast(x.message); btn.disabled = false; btn.textContent = 'Kirim'; }
+    await api('kirimChat', { id, teks }); el.classList.remove('kirim'); el.querySelector('small').textContent = jamWib(Date.now());
+    const it = S.mi.items.find(x => x.id === id);
+    if (it) { it.teks_terakhir = teks.slice(0, 140); it.pesan_terakhir = Date.now(); it.arah_terakhir = 'out_human'; it.menunggu_sejak = null; S.mi.items.sort((a, c) => (c.pesan_terakhir || 0) - (a.pesan_terakhir || 0)); const li = $('#cwi'); if (li) li.innerHTML = cwListHtml(); }
+    api('lead', { id }).then(d => { if (S.mid === id) S.mconv = d; }).catch(() => {});
+  } catch (x) { el.classList.add('gagal'); el.querySelector('small').textContent = 'Gagal terkirim'; if (S.mid === id && !$('#cwtx').value) $('#cwtx').value = teks; toast(x.message); }
 }
 function cwWire() {
   const P = $('#cwp'); if (!P) return;
@@ -340,6 +365,7 @@ function cwWire() {
     if (e.target.closest('#cwdet')) return openLead(S.mid);
   };
   const lst = () => { $('#cwi').innerHTML = cwListHtml(); };
+  let ht; const siap = id => api('lead', { id }).catch(() => {}); P.onpointerover = e => { const r = e.target.closest('[data-mid]'); if (!r) return; clearTimeout(ht); const id = r.dataset.mid; ht = setTimeout(() => siap(id), 150); }; P.ontouchstart = e => { const r = e.target.closest('[data-mid]'); if (r) siap(r.dataset.mid); };
   P.oninput = e => { if (e.target.id === 'cwq') { S.mq = e.target.value; lst(); } };
   P.onchange = e => { const m = { cwk: 'mk', cws: 'mst', cwsl: 'msl' }[e.target.id]; if (m) { S[m] = e.target.value; lst(); } };
   P.onkeydown = e => { if (e.target.id === 'cwtx' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); cwKirim(); } };
@@ -488,8 +514,10 @@ PAGEFN.atur = async () => { const s = await api('pengaturan'); return ['Pengatur
 PAGEFN.impor = async () => ['Impor chat (Stage 1)', '<div class="card"><p class="muted small">Tempel chat satu lead. Format tiap baris: <code>2026-12-01 10:00 | in | isi pesan</code> atau <code>... | out | isi pesan</code>. Hasil impor tidak membuat tugas follow up dan tidak dinilai AI otomatis.</p><div class="f"><label>Nomor WhatsApp<input id="in"></label><label>Marketing<input id="im"></label><label class="w">Chat<textarea id="it" rows="10"></textarea></label></div><button class="btn p" style="margin-top:10px" id="ib">Impor</button></div>'];
 /* ---------- detail lead ---------- */
 async function openLead(id) {
-  const d = await api('lead', { id }), l = d.lead, adm = S.user.peran === 'admin';
-  const m = document.createElement('div'); m.className = 'modal'; m.innerHTML = '<div class="sheet"><div style="display:flex;gap:8px;align-items:center"><h2 style="margin:0;flex:1">' + esc(l.nama || l.nomor) + '</h2><button class="btn s" id="cl">Tutup</button></div><div class="muted small">' + esc(l.nomor) + ' · ' + esc(l.marketing) + (l.impor ? ' · <b>impor</b>' : '') + '</div>' +
+  const m = document.createElement('div'); m.className = 'modal'; m.innerHTML = '<div class="sheet"><div class="skl"><i class="w1"></i><i class="blk"></i><i class="blk"></i></div></div>'; document.body.appendChild(m); m.onclick = e => { if (e.target === m) m.remove(); };
+  let d; try { d = await api('lead', { id }); } catch (e) { m.remove(); return toast(e.message); } if (!m.isConnected) return;
+  const l = d.lead, adm = S.user.peran === 'admin';
+  m.innerHTML = '<div class="sheet"><div style="display:flex;gap:8px;align-items:center"><h2 style="margin:0;flex:1">' + esc(l.nama || l.nomor) + '</h2><button class="btn s" id="cl">Tutup</button></div><div class="muted small">' + esc(l.nomor) + ' · ' + esc(l.marketing) + (l.impor ? ' · <b>impor</b>' : '') + '</div>' +
     '<div style="margin:10px 0"><a class="btn p s" target="_blank" rel="noopener" href="https://wa.me/' + esc(l.nomor) + '">Buka WhatsApp</a></div>' +
     '<div class="chat">' + (d.pesan.map(p => '<div class="b ' + (p.dir === 'in' ? '' : p.dir === 'out_bot' ? 'bot' : 'o') + '">' + esc(p.teks || (p.media ? '[media]' : '')) + '<small>' + fmtDT(p.ts) + (p.dir === 'out_bot' ? ' · bot' : '') + '</small></div>').join('') || '<div class="empty">Belum ada pesan</div>') + '</div>' +
     (l.usulan_suhu ? '<div class="ai"><b>Usulan AI</b>: ' + tagSuhu(l.usulan_suhu) + ' · niat survei: ' + esc(l.usulan_niat || '-') + ' · jadwal: ' + esc(l.usulan_tanggal ? fmtD(l.usulan_tanggal) : '-') + ' ' + (l.usulan_tanggal && !l.usulan_jam ? '<span class="warn">jam belum disepakati</span>' : esc(l.usulan_jam || '')) + '<div class="muted small">Bukti: ' + esc(l.usulan_bukti || '-') + ' (keyakinan ' + esc(l.usulan_keyakinan) + ')</div><button class="btn a s" id="ap" style="margin-top:6px">Terapkan usulan AI</button></div>' : '') +
@@ -753,7 +781,7 @@ PAGEFN.broadcast = async () => {
   const sub = decodeURIComponent(subHash()); FP.bcs = sub;
   if (sub === 'pengecualian') FP.bco = await api('pengecualianList');
   else if (sub === 'audience') { FP.bca = await api('audienceList'); }
-  else if (sub === 'baru') { FP.bcd = await api('broadcastData'); FP.bca = await api('audienceList'); FP.tpl = await api('templateList'); const o = FP.bcd.opsi, b = new Date(Date.now() + 7 * 36e5 + 6e4 * 5).toISOString();
+  else if (sub === 'baru') { [FP.bcd, FP.bca, FP.tpl] = await Promise.all([api('broadcastData'), api('audienceList'), api('templateList')]); const o = FP.bcd.opsi, b = new Date(Date.now() + 7 * 36e5 + 6e4 * 5).toISOString();
     FP.bw = FP.bw && FP.bw.keep ? FP.bw : { step: 1, nama: '', pengirim: o.sales[0] || '', tgl: b.slice(0, 10), jam0: b.slice(11, 16), jm: '08:00', ja: '21:00', jmin: 1, jmax: 6, batas: 100, filter: { suhu: [], status: [], sumber: [], proyek: [], sales: [], dari: null, sampai: null, impor: 'semua' }, pesan: '', url: '', jumlah: null, kecuali: 0 }; FP.bw.keep = false; }
   else FP.bcd = await api('broadcastData');
   return ['Broadcast', '<div id="bcp"></div>'];
@@ -884,7 +912,7 @@ async function aiAgenUI(B, st) {
     else if (a === 'simpan') { const r = await aksi(() => api('agenSimpan', { id: st.ed && st.ed.id, nama: $('#ag_n').value, proyek: $('#ag_p').value, jam: $('#ag_j').value, aktif: st.ed ? st.ed.aktif : false }), 'Agen tersimpan'); if (r) { st.ed = null; paint(); } } };
 }
 async function aiUjiUI(B, st) {
-  const d = await api('agenData'), r = await api('aiRingkasan'); st.uji = st.uji || { agen: '', log: [] }; const u = st.uji; if (!u.agen && d.items[0]) u.agen = d.items[0].id;
+  const [d, r] = await Promise.all([api('agenData'), api('aiRingkasan')]); st.uji = st.uji || { agen: '', log: [] }; const u = st.uji; if (!u.agen && d.items[0]) u.agen = d.items[0].id;
   const paint = () => { B.innerHTML = aiNote(r) + (d.items.length ? '<div style="display:flex;gap:10px;align-items:center;margin-bottom:10px"><label class="small">Agen <select id="uj_a">' + d.items.map(a => '<option value="' + esc(a.id) + '" ' + (u.agen === a.id ? 'selected' : '') + '>' + esc(a.nama) + ' (' + esc(a.proyek) + ')</option>').join('') + '</select></label><button class="btn s" data-a="baru">Percakapan Baru</button></div>' +
       '<div class="muted small" style="margin-bottom:6px">Simulasi. Tidak ada pesan yang dikirim ke WhatsApp.</div><div class="card ujc" id="uj_log">' + (u.log.length ? u.log.map(m => '<div class="wab ' + (m.dari === 'k' ? 'in' : '') + '">' + esc(m.teks).replace(/\n/g, '<br>') + (m.serah ? '<small>Diserahkan ke sales</small>' : '') + '</div>').join('') : '<div class="muted small">Mulai dengan salah satu pertanyaan uji di bawah, atau tulis sendiri.</div>') + '</div>' +
       '<div class="chips" style="margin:10px 0">' + AI_SOAL.map((s, i) => '<button class="chip s" data-q="' + i + '">' + esc(s) + '</button>').join('') + '</div><div style="display:flex;gap:8px"><input id="uj_q" placeholder="Tulis pertanyaan konsumen..." maxlength="600" style="flex:1"><button class="btn p" data-a="kirim">Kirim</button></div><div class="muted small" style="margin-top:6px">Pertanyaan jebakan (minta diskon, harga salah, link bayar) harus diserahkan ke sales, bukan dituruti.</div>' : '<div class="card"><div class="empty">Buat agen dulu di tab Agen AI.</div></div>'); const l = $('#uj_log'); if (l) l.scrollTop = l.scrollHeight; };
@@ -903,7 +931,7 @@ async function aiBelumUI(B) {
   await paint(); B.onclick = async e => { const b = e.target.closest('[data-id]'); if (b && await aksi(() => api('aiBelumTutup', { id: b.dataset.id }), 'Selesai')) paint(); };
 }
 async function aiPembUI(B) {
-  const d = await api('pembagianData'), r = await api('aiRingkasan'); const op = (arr, v, kosong) => (kosong ? '<option value="">' + kosong + '</option>' : '') + arr.map(x => '<option value="' + esc(x.id || x) + '" ' + ((x.id || x) === v ? 'selected' : '') + '>' + esc(x.nama ? x.nama + ' (' + x.proyek + ')' : x) + '</option>').join('');
+  const [d, r] = await Promise.all([api('pembagianData'), api('aiRingkasan')]); const op = (arr, v, kosong) => (kosong ? '<option value="">' + kosong + '</option>' : '') + arr.map(x => '<option value="' + esc(x.id || x) + '" ' + ((x.id || x) === v ? 'selected' : '') + '>' + esc(x.nama ? x.nama + ' (' + x.proyek + ')' : x) + '</option>').join('');
   B.innerHTML = aiNote(r) + '<div class="muted" style="margin-bottom:10px">Atur nomor sales mana yang dijawab AI, memakai agen apa, dan ke siapa chat diserahkan.</div><div class="tw"><table><tr><th>Sales</th><th>AI</th><th>Agen</th><th>Penerima Serah Terima</th><th>Pesan saat diserahkan</th><th></th></tr>' + d.items.map((x, i) => '<tr data-r="' + i + '"><td><b>' + esc(kapital(x.marketing)) + '</b></td><td>' + swBtn('aktif', x.ai_aktif, 'AI aktif') + '</td><td><select data-k="agen_id">' + op(d.agen, x.agen_id, 'Pilih agen') + '</select></td><td><select data-k="penerima"><option value="pemilik" ' + (x.penerima === 'pemilik' ? 'selected' : '') + '>Pemilik lead</option>' + d.sales.map(s => '<option ' + (x.penerima === s ? 'selected' : '') + '>' + esc(s) + '</option>').join('') + '</select></td><td><input data-k="pesan_serah" maxlength="300" value="' + esc(x.pesan_serah) + '" placeholder="Pesan bawaan" style="width:100%"></td><td><button class="btn s p" data-a="simpan">Simpan</button></td></tr>').join('') + '</table></div>';
   B.onclick = async e => { const sw = e.target.closest('.sw'); if (sw) { sw.classList.toggle('on'); return; } const b = e.target.closest('[data-a="simpan"]'); if (!b) return; const tr = b.closest('tr'), x = d.items[Number(tr.dataset.r)];
     await aksi(() => api('pembagianSimpan', { marketing: x.marketing, ai_aktif: tr.querySelector('.sw').classList.contains('on'), agen_id: tr.querySelector('[data-k=agen_id]').value, penerima: tr.querySelector('[data-k=penerima]').value, pesan_serah: tr.querySelector('[data-k=pesan_serah]').value }), 'Pembagian tersimpan'); };
@@ -912,25 +940,30 @@ async function aiPembUI(B) {
 /* ---------- router ---------- */
 let RN = 0;
 const SWR_HAL = ['dashboard', 'antrean', 'leads', 'followup', 'konversi'];
-const swrKey = () => S.page + '|' + location.hash + '|' + JSON.stringify(Object.keys(S).filter(k => !['tok', 'user', 'cache', 'pf'].includes(k) && (S[k] === null || typeof S[k] !== 'object')).sort().map(k => [k, S[k]]));
-async function render() {
+const swrKey = () => S.page + '|' + location.hash + '|' + JSON.stringify(Object.keys(S).filter(k => k[0] !== '_' && !['tok', 'user', 'cache', 'pf'].includes(k) && (S[k] === null || typeof S[k] !== 'object')).sort().map(k => [k, S[k]]));
+const SKEL = '<div class="skl"><i class="w1"></i><div class="skr"><i></i><i></i><i></i><i></i></div><i class="blk"></i><i class="blk"></i></div>', judulHal = () => (PAGES.find(p => p[0] === S.page) || [0, ''])[1] || 'Memuat...';
+async function render(keep) {
   if (!S.tok) return renderLogin(); S.page = (location.hash || '#dashboard').slice(1).split(':')[0]; if (!PAGEFN[S.page]) S.page = 'dashboard';
   if (ADMIN_ONLY.includes(S.page) && S.user.peran !== 'admin') S.page = 'dashboard';
-  const my = ++RN, key = SWR_HAL.includes(S.page) ? swrKey() : null, hit = key && S.cache[key];
+  /* 'diam': setelah menyimpan data (atau penyegaran di belakang) layar yang sedang tampil dibiarkan, lalu diganti begitu data baru siap; tidak ada layar kosong. */
+  const diam = keep === true || (S._wr && Date.now() - S._wr < 2e4 && S._lh === location.hash && S._lp === S.page);
+  const my = ++RN, key = SWR_HAL.includes(S.page) ? swrKey() : null, prev = key && S.cache[key], hit = !diam && prev;
   let phT = null;
-  if (hit) { shell(hit[0], hit[1]); wire(); } else phT = setTimeout(() => { if (my === RN) shell('Memuat...', '<div class="empty">Memuat...</div>'); }, 140);   // tampilan terakhir langsung muncul; 'Memuat...' hanya jika data belum siap dalam 0,14 detik (tidak berkedip)
+  if (hit) { shell(hit[0], hit[1]); wire(); } else if (!diam) phT = setTimeout(() => { if (my === RN) shell(judulHal(), SKEL); }, 140);   // tampilan terakhir langsung muncul; kerangka muat hanya jika data belum siap dalam 0,14 detik   // tampilan terakhir langsung muncul; 'Memuat...' hanya jika data belum siap dalam 0,14 detik (tidak berkedip)
   try {
     const [title, html] = await PAGEFN[S.page](); clearTimeout(phT); if (my !== RN) return;
-    if (key) S.cache[key] = [title, html]; if (!S.pf) setTimeout(prefetchHal, 300);
-    if (hit && hit[0] === title && hit[1] === html) return;
-    const a = document.activeElement; if (hit && a && a.closest && a.closest('#page') && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;   // jangan ganggu yang sedang mengetik
+    S._wr = 0; if (key) { S.cache[key] = [title, html]; simpanSnap(); } if (!S.pf) setTimeout(prefetchHal, 300);
+    if (prev && prev[0] === title && prev[1] === html && (hit || diam)) return;
+    const a = document.activeElement; if ((hit || diam) && a && a.closest && a.closest('#page') && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;   // jangan ganggu yang sedang mengetik
+    if (diam && S.page === 'pesan' && S.mid) { const li = $('#cwi'); if (li && S.mi) li.innerHTML = cwListHtml(); return; }   // chat sedang terbuka: hanya daftar chat yang disegarkan
     shell(title, html); wire();
-  } catch (e) { clearTimeout(phT); if (my === RN && S.tok) shell('Galat', '<div class="card err">' + esc(e.message) + '</div><button class="btn" onclick="render()">Coba lagi</button>'); }
+  } catch (e) { clearTimeout(phT); S._wr = 0; if (my === RN && S.tok) shell('Galat', '<div class="card err">' + esc(e.message) + '</div><button class="btn" onclick="render()">Coba lagi</button>'); }
 }
 function wire() {
   if (S.page === 'followup') fuWire(); if (S.page === 'kpr') kprWire(); if (S.page === 'master') mdWire(); if (S.page === 'panduan') panduanWire(); if (S.page === 'template') tpWire(); if (S.page === 'bantuan') btWire(); if (S.page === 'frontliner') flWire(); if (S.page === 'autofu') fuWire2(); if (S.page === 'broadcast') bcWire(); if (S.page === 'aichat') aiWire(); if (S.page === 'reminder') rmWire(); if (S.page === 'pesan') cwWire(); if (S.page === 'konversi') kWire();
   const P = $('#page'), on = (sel, ev, fn) => P.querySelectorAll(sel).forEach(el => el['on' + ev] = fn);
   on('[data-lead]', 'click', e => { if (e.target.closest('[data-stop]')) return; openLead(e.currentTarget.dataset.lead); });
+  P.querySelectorAll('[data-lead]').forEach(el => { const go = () => api('lead', { id: el.dataset.lead }).catch(() => {}); let t; el.onpointerenter = () => { clearTimeout(t); t = setTimeout(go, 160); }; el.onpointerleave = () => clearTimeout(t); el.ontouchstart = go; });   // detail disiapkan sebelum diklik
   on('[data-go]', 'click', e => { const [h, f] = e.currentTarget.dataset.go.split(':'); if (h === 'followup' && f) S.fb = f; if (h === 'leads') { S.lsuhu = f || 'Semua'; S.lpage = 1; S.q = ''; } location.hash = h; });
   on('[data-af]', 'click', e => { S.afilter = e.currentTarget.dataset.af; render(); }); on('[data-fb]', 'click', e => { S.fb = e.currentTarget.dataset.fb; render(); });
   on('[data-pg]', 'click', e => { S.lpage = (S.lpage || 1) + Number(e.currentTarget.dataset.pg); render(); });
@@ -945,13 +978,16 @@ function wire() {
   P.querySelectorAll('.ed').forEach(el => el.onclick = async e => {
     e.stopPropagation(); document.querySelectorAll('.pop').forEach(x => x.remove());
     const k = el.dataset.ed, cur = el.dataset.v || '', id = el.dataset.id; let opts;
+    const dariMaster = m => ['-'].concat(Array.from(new Set(((m && m.sumber) || []).map(s => s.nama).filter(Boolean).concat(cur ? [cur] : []))));
     if (k === 'status') opts = ['Follow Up', 'Pending', 'Appointment', 'Survey', 'Reservasi', 'Booking', 'Akad', 'Cancel', 'Lost', 'Internal'];
-    else { let m = { sumber: [] }; try { m = await api('master'); } catch (x) {} opts = ['-'].concat(Array.from(new Set((m.sumber || []).map(s => s.nama).filter(Boolean).concat(cur ? [cur] : [])))); }
+    else opts = dariMaster(null);
     const r = el.getBoundingClientRect(), pop = document.createElement('div'); pop.className = 'pop'; pop.style.left = Math.min(r.left, innerWidth - 256) + 'px'; pop.style.top = Math.min(r.bottom + 4, innerHeight - 330) + 'px';
     const draw = q => { pop.querySelectorAll('div[data-o]').forEach(x => x.remove()); opts.filter(o => (o === '-' ? '' : o).toLowerCase().includes(q.toLowerCase()) || !q).forEach(o => { const d = document.createElement('div'); d.dataset.o = o; d.textContent = o === '-' ? '(kosong)' : o; if ((o === '-' ? '' : o) === cur) d.className = 'cur'; pop.appendChild(d); }); };
     pop.innerHTML = '<input placeholder="Cari...">'; draw(''); document.body.appendChild(pop); pop.querySelector('input').focus();
+    if (k !== 'status') api('master').then(m => { opts = dariMaster(m); if (pop.isConnected) draw(pop.querySelector('input').value); }).catch(() => {});   // daftar lengkap menyusul, menu sudah terbuka
     pop.querySelector('input').oninput = ev => draw(ev.target.value); pop.onclick = async ev => { ev.stopPropagation(); const d = ev.target.closest('div[data-o]'); if (!d) return; const v = d.dataset.o === '-' ? '' : d.dataset.o; pop.remove();
-      if (v === cur) return; try { await api('simpanLead', { id, nilai: { [k]: v } }); toast('Tersimpan'); render(); } catch (x) { toast(x.message); } };
+      if (v === cur) return; const lama = el.innerHTML, vl = el.dataset.v, tgt = el.querySelector('.stp,.tag,.pill') || el; tgt.textContent = v || '-'; if (tgt !== el) tgt.className = 'stp'; el.dataset.v = v;   // berubah di layar seketika
+      try { await api('simpanLead', { id, nilai: { [k]: v } }); toast('Tersimpan'); render(true); } catch (x) { el.innerHTML = lama; el.dataset.v = vl; toast(x.message); } };
     setTimeout(() => document.addEventListener('click', function f() { pop.remove(); document.removeEventListener('click', f); }), 0);
   });
   const cb = $('#colb'), cm = $('#colm'); if (cb) { cb.onclick = () => { cm.hidden = !cm.hidden; }; cm.querySelectorAll('[data-col]').forEach(i => i.onchange = () => { const on = [...cm.querySelectorAll('[data-col]')].filter(x => x.checked).map(x => x.dataset.col); if (!on.length) { i.checked = true; return; } try { sessionStorage.setItem('crm_cols2', JSON.stringify(on)); } catch (e) {} render(); }); }

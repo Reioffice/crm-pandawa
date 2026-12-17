@@ -384,4 +384,12 @@ tr.link:hover,.tw tr[data-lead]:hover,.tw tr[data-lid]:hover{background:#F6F8F4!
 @media(max-width:860px){.lgp .lots{top:auto;bottom:-30px;right:-50px}}
 @media(max-width:860px){.lgp .lots{top:-14px;bottom:auto;right:-90px;width:380px;opacity:.5}}
 
+/* kerangka muat (pengganti tulisan "Memuat...") dan keadaan pesan terkirim */
+.skl i{display:block;border-radius:12px;background:linear-gradient(90deg,#E9ECE5 25%,#F4F6F1 37%,#E9ECE5 63%);background-size:400% 100%;animation:skl 1.3s ease infinite}
+.skl .w1{height:22px;width:34%;margin-bottom:18px}.skl .skr{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}.skl .skr i{height:92px}.skl .blk{height:150px;margin-bottom:14px}
+@keyframes skl{from{background-position:100% 0}to{background-position:0 0}}
+@media(max-width:760px){.skl .skr{grid-template-columns:1fr 1fr}}
+.cwm.kirim{opacity:.62}.cwm.gagal{background:#F6E4DE!important}.cwm.gagal small{color:#9C3A24;font-weight:600}
+.lg .login .lr{display:flex;gap:8px;align-items:center;font-weight:500;margin:0 0 14px;color:var(--tx2)}.lg .login .lr input{width:auto;margin:0;padding:0}
+
 /*PREMIUM:END*/
